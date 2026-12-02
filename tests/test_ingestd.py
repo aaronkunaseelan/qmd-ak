@@ -833,11 +833,14 @@ def test_a_failed_schema_rebuild_stays_a_rebuild(tmp_path, monkeypatch):
     monkeypatch.setattr('qmd2.ingestd.LEASE', tmp_path / 'heavy.lock')
     store = tmp_path / 'store'
     daemon = Ingestd(store, remote=False)
-    # Two doc packs: 'claude' is rebuilt first, then the 'pi' pack cannot be read.
+    # Three doc packs: the merge reads each lane's first pack, then the second 'pi' pack cannot
+    # be read.
     doc_pack_record(daemon, 'claude', 1)
     doc_pack_record(daemon, 'pi', 2)
+    daemon.packs.seal('doc', 'pi', 0)
+    doc_pack_record(daemon, 'pi', 3)
     daemon.commit()
-    unreadable = daemon.packs.path('doc', 'pi', 0)
+    unreadable = daemon.packs.path('doc', 'pi', 1)
     saved = unreadable.read_bytes()
     close_daemon(daemon)
     del daemon
@@ -882,12 +885,12 @@ def test_a_failed_schema_rebuild_stays_a_rebuild(tmp_path, monkeypatch):
     try:
         assert daemon.rebuild_on_start and (store / 'reindex.request').exists()
         daemon.request(seconds=60)
-        # The rebuild advanced over the first pack, then died on the unreadable one and stays owed.
+        # The rebuild advanced over the first packs, then died on the unreadable one and stays owed.
         assert not (store / 'reindex.request').exists()
         assert daemon.maintenance is not None and daemon.visible_index is not None
         assert daemon.maintenance['source'] is None and daemon.maintenance['stage'] == 'read'
         cursor = dict(daemon.maintenance['cursor'])
-        assert list(cursor) == ['claude:0']
+        assert list(cursor) == ['claude:0', 'pi:0']
         assert daemon.index.path == store / 'index-rebuild'
         assert daemon.index.lookup('claude:synthetic#1')
         result = json.loads((store / 'reindex.result').read_text())
@@ -921,6 +924,7 @@ def test_a_failed_schema_rebuild_stays_a_rebuild(tmp_path, monkeypatch):
         assert not (store / 'reindex.request').exists()
         assert daemon.index.lookup('claude:synthetic#1')
         assert daemon.index.lookup('pi:synthetic#2')
+        assert daemon.index.lookup('pi:synthetic#3')
     finally:
         close_daemon(daemon)
 
@@ -1206,3 +1210,167 @@ def test_session_origin_migration_once_filesystem(tmp_path):
             del daemon
     finally:
         ROOTS[:] = original_roots
+
+
+def rewritten_after_exclusion(home, monkeypatch, second):
+    """A WhatsApp image whose OCR A is excluded, then written again as B after the restore.
+
+    Live order: A (attachment lane), A's tombstone and the restored message (whatsapp lane), B
+    (attachment lane). `second` is Vision's and Azure's answer for B.
+    """
+    from qmd2 import attachments
+    from qmd2.doc import dumps
+    from qmd2.ingestd import Ingestd
+
+    home.mkdir()
+    parent = 'wa:synthetic:9@g.us:message'
+    image = b'\x89PNG\r\n\x1a\n' + b'synthetic pixels' * 8
+    decoded = {
+        'id': 'message',
+        'chat': '9@g.us',
+        'sender': '8@s.whatsapp.net',
+        'timestamp': '2026-10-20T00:00:00Z',
+        'kind': 'message',
+        'text': 'Synthetic harbor',
+        'media': [
+            dict(
+                type='image',
+                mimetype='image/png',
+                fileName='photo.png',
+                fileLength=str(len(image)),
+            )
+        ],
+    }
+    ctx = {'account': 'synthetic', 'key': '9@g.us:message', 'time': '2026-10-20T00:00:00Z'}
+    message = dumps({'raw': {'journal': 'synthetic'}, 'decoded': decoded}).encode()
+    for lane, key, body, labels in (
+        ('whatsapp', '9@g.us:message', message, {}),
+        ('attachment', parent + '/att/0', image, {'archive_only': 'true'}),
+    ):
+        root = home / 'spool' / lane
+        root.mkdir(parents=True)
+        (root / 'payload').write_bytes(body)
+        entry = dict(
+            schema='qmd.spool-entry.v1',
+            source=lane,
+            account='synthetic',
+            key=key,
+            sha256=hashlib.sha256(body).hexdigest(),
+            bytes=len(body),
+            path='payload',
+            captured_at='2026-10-20T00:00:00Z',
+            state={'labels': labels},
+        )
+        (root / 'index.jsonl').write_text(json.dumps(entry) + '\n')
+    daemon = Ingestd(home, remote=False)
+    daemon.spool()
+    daemon.commit()
+    first = 'Synthetic lighthouse harbor'
+    monkeypatch.setattr(attachments, 'vision_ocr', lambda path: (first, 'synthetic-vision@1', 1))
+    monkeypatch.setattr(attachments, 'azure_di', lambda *a, **k: (second, 'synthetic-azure@1', 1))
+    assert attachments.demand(home, parent + '/att/0', lambda message: None)['state'] == 'done'
+    daemon.spool()
+    daemon.attachment_outcomes()
+    daemon.record('whatsapp', dumps({'decoded': dict(decoded, kind='protocol')}).encode(), ctx)
+    daemon.commit()
+    assert daemon.state.get('deleted:' + parent + '/att/0/ocr')
+    restored = dumps({'raw': {'history_sha256': 'synthetic'}, 'decoded': decoded}).encode()
+    daemon.record('whatsapp', restored, ctx)
+    daemon.commit()
+    monkeypatch.setattr(attachments, 'vision_ocr', lambda path: (second, 'synthetic-vision@1', 1))
+    row = json.loads(attachments.queue_path(home, parent + '/att/0').read_text())
+    assert 'retry_of' not in row
+    attachments.process(home, row, lambda message: None)
+    daemon.spool()
+    daemon.commit()
+    return daemon, parent + '/att/0'
+
+
+def close_rebuilt(daemon):
+    daemon.index.writer.wait_merging_threads()
+    close_daemon(daemon)
+
+
+def test_full_rebuild_keeps_an_output_rewritten_after_its_exclusion(tmp_path, monkeypatch):
+    from qmd2.cli import get_docs
+
+    second = 'Synthetic rewritten beacon text'
+    daemon, attachment = rewritten_after_exclusion(tmp_path / 'qmd', monkeypatch, second)
+    try:
+        assert second in get_docs(daemon.home, attachment + '/ocr')[0]['parts'][0]['text']
+        while not daemon.reindex():
+            pass
+        assert second in get_docs(daemon.home, attachment + '/ocr')[0]['parts'][0]['text']
+    finally:
+        close_rebuilt(daemon)
+
+
+def test_full_rebuild_keeps_an_outcome_written_after_its_sibling_output_was_tombstoned(
+    tmp_path, monkeypatch
+):
+    import pytest
+
+    from qmd2.attachments import stored_outcome
+    from qmd2.cli import get_docs
+
+    daemon, attachment = rewritten_after_exclusion(tmp_path / 'qmd', monkeypatch, '')
+    try:
+        before = stored_outcome(daemon.home, attachment, output=False)
+        assert (before['state'], before['reason']) == ('unavailable', 'no_text')
+        while not daemon.reindex():
+            pass
+        assert stored_outcome(daemon.home, attachment, output=False) == before
+        with pytest.raises(LookupError):
+            get_docs(daemon.home, attachment + '/ocr')
+    finally:
+        close_rebuilt(daemon)
+
+
+def test_full_rebuild_resumes_mid_merge(tmp_path, monkeypatch):
+    from qmd2.cli import get_docs
+
+    second = 'Synthetic rewritten beacon text'
+    daemon, attachment = rewritten_after_exclusion(tmp_path / 'qmd', monkeypatch, second)
+    ids = [attachment.rsplit('/att/', 1)[0], attachment, attachment + '/ocr']
+    try:
+        while not daemon.reindex():
+            pass
+        whole = [daemon.index.lookup(id) for id in ids]
+        slices = 1
+        # A deadline already past stops each slice after one record.
+        while not daemon.reindex(seconds=0):
+            slices += 1
+        assert slices > 4
+        assert [daemon.index.lookup(id) for id in ids] == whole
+        assert second in get_docs(daemon.home, ids[2])[0]['parts'][0]['text']
+    finally:
+        close_rebuilt(daemon)
+
+
+def test_full_rebuild_merges_a_legacy_record_without_an_arrival(tmp_path, monkeypatch):
+    """A doc header from before the arrival stamp carries `arrived: null`; the merge reads it as 0 (/check C1)."""
+    from qmd2.cli import get_docs
+    from qmd2.doc import dumps, version
+
+    daemon, attachment = rewritten_after_exclusion(tmp_path / 'qmd', monkeypatch, 'Synthetic rewritten beacon text')
+    legacy = dict(
+        id='gmail:synthetic:legacy',
+        item='gmail:synthetic:legacy',
+        source='gmail',
+        group='mail',
+        kind='message',
+        time='2026-10-12T00:00:00Z',
+        parts=[dict(kind='authored', text='synthetic legacy')],
+        parser='gmail@1',
+    )
+    legacy['version'] = version(legacy)
+    daemon.packs.append('doc', 'gmail', {'id': legacy['id'], 'arrived': None}, dumps(legacy).encode())
+    daemon.packs.sync()
+    daemon.state.commit()
+    try:
+        while not daemon.reindex():
+            pass
+        assert get_docs(daemon.home, legacy['id'])[0]['parts'][0]['text'] == 'synthetic legacy'
+        assert 'Synthetic rewritten beacon text' in get_docs(daemon.home, attachment + '/ocr')[0]['parts'][0]['text']
+    finally:
+        close_rebuilt(daemon)

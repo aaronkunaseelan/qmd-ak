@@ -274,3 +274,92 @@ def test_a_stage_failure_journals_its_item_stage_and_attempt(tmp_path, monkeypat
         for n in (1, 2)
     ]
     assert str(audio) not in ''.join(lines) and str(tmp_path) not in ''.join(lines)
+
+
+def whatsapp_image(home):
+    """A store holding one WhatsApp message with an archived image, its extraction queued."""
+    import hashlib
+    import json
+
+    from qmd2.doc import dumps
+    from qmd2.ingestd import Ingestd
+
+    home.mkdir()
+    image = b'\x89PNG\r\n\x1a\n' + b'synthetic pixels' * 8
+    parent = 'wa:synthetic:9@g.us:message'
+    decoded = {
+        'id': 'message',
+        'chat': '9@g.us',
+        'sender': '8@s.whatsapp.net',
+        'timestamp': '2026-10-20T00:00:00Z',
+        'kind': 'message',
+        'text': 'Synthetic harbor',
+        'media': [
+            dict(type='image', mimetype='image/png', fileName='p.png', fileLength=str(len(image)))
+        ],
+    }
+    message = dumps({'raw': {'journal': 'synthetic'}, 'decoded': decoded}).encode()
+    for lane, key, body, labels in (
+        ('whatsapp', '9@g.us:message', message, {}),
+        ('attachment', parent + '/att/0', image, {'archive_only': 'true'}),
+    ):
+        root = home / 'spool' / lane
+        root.mkdir(parents=True)
+        (root / 'payload').write_bytes(body)
+        entry = dict(
+            schema='qmd.spool-entry.v1',
+            source=lane,
+            account='synthetic',
+            key=key,
+            sha256=hashlib.sha256(body).hexdigest(),
+            bytes=len(body),
+            path='payload',
+            captured_at='2026-10-20T00:00:00Z',
+            state={'labels': labels},
+        )
+        (root / 'index.jsonl').write_text(json.dumps(entry) + '\n')
+    daemon = Ingestd(home, remote=False)
+    daemon.spool()
+    daemon.commit()
+    return daemon, parent + '/att/0'
+
+
+def test_materialise_retries_a_failed_outcome(tmp_path, monkeypatch):
+    import json
+
+    def broken(path):
+        raise attachments.Failed('synthetic')
+
+    monkeypatch.setattr(attachments, 'vision_ocr', broken)
+    monkeypatch.setattr(attachments, 'azure_di', lambda *a, **k: pytest.fail('azure called'))
+    home = tmp_path / 'qmd'
+    daemon, identifier = whatsapp_image(home)
+    try:
+        assert attachments.process(home, {'id': identifier})['state'] == 'failed'
+        daemon.spool()
+        daemon.commit()
+        failed = attachments.stored_outcome(home, identifier)
+        assert failed['state'] == 'failed'
+
+        # The failed queue row is still there; the retry replaces it.
+        assert attachments.materialise(home, identifier) == (identifier, 'queued')
+        row = json.loads(attachments.queue_path(home, identifier).read_text())
+        assert row['retry_of'] == failed['outcome_hash'] and row['attempts'] == 0
+        assert attachments.materialise(home, identifier) == (identifier, 'queued')
+
+        # Vision reads nothing from an image that never had text: a source answer, kept as is.
+        monkeypatch.setattr(attachments, 'vision_ocr', lambda path: ('', 'synthetic-vision@1', 1))
+        assert attachments.process(home, {'id': identifier})['state'] == 'unavailable'
+        daemon.spool()
+        daemon.attachment_outcomes()
+        daemon.commit()
+        stored = attachments.stored_outcome(home, identifier)
+        assert (stored['state'], stored['reason']) == ('unavailable', 'no_text')
+        assert stored['retry_of'] == failed['outcome_hash']
+        assert attachments.materialise(home, identifier) == (identifier, 'unavailable')
+        assert not attachments.queue_path(home, identifier).exists()
+    finally:
+        daemon.upload_pool.shutdown()
+        daemon.index.writer.wait_merging_threads()
+        daemon.state.db.close()
+        daemon.lock.close()

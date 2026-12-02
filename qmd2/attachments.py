@@ -276,8 +276,8 @@ def enqueue(
     path = queue_path(home, identifier)
     queued = queued_row(path)
     stored = stored_outcome(home, identifier, output=False)
-    # rescue retries what qmd itself broke (state failed); a source refusal (unavailable) stands.
-    retry = retry_failed and (stored or queued or {}).get('state') == 'failed'
+    # A retry replaces what qmd itself broke or lost; a source refusal (unavailable) stands.
+    retry = retry_failed and lost_answer(home, identifier, stored or queued)
     redo_fetch = (
         stored
         and ref['source'] in ('x', 'link')
@@ -378,6 +378,18 @@ def prior_text(home, identifier):
         return state.get('deleted:' + identifier + '/ocr') is not None
     finally:
         state.db.close()
+
+
+def lost_answer(home, identifier, stored):
+    """Whether an outcome is qmd's failure, or Vision's empty read of an image that had text."""
+    if not stored:
+        return False
+    return stored.get('state') == 'failed' or (
+        stored.get('state') == 'unavailable'
+        and stored.get('reason') == 'no_text'
+        and stored.get('azure_pages') == 0
+        and prior_text(home, identifier)
+    )
 
 
 def enqueue_auto(home, raw, docs, capture, automatic=True):
@@ -1015,20 +1027,25 @@ def materialise(home, identifier, pages=None, parent=None):
             raise LookupError()
         return materialise(home, ref['url'], pages, parent)
     stored = stored_outcome(home, identifier, output=False)
-    if stored:
+    # An explicit materialise retries a lost answer; every other stored outcome is the answer.
+    retry = lost_answer(home, identifier, stored) and '/att/' in identifier
+    if stored and not retry:
         return identifier, stored['state']
     queued = queue_path(home, identifier)
     if row := queued_row(queued):
         if not visible(row['parent']):
             raise LookupError()
-        return identifier, row['state']
+        if not (retry and row['state'] == 'failed'):
+            return identifier, row['state']
     if identifier.startswith(('http://', 'https://')):
         return materialise_link(home, identifier, pages, parent)
     if '/att/' not in identifier:
         get_docs(home, identifier)
         raise LookupError()
     parent, _, ref = attachment_ref(home, identifier)
-    return identifier, enqueue(home, identifier, parent, dict(ref, pages=pages))
+    return identifier, enqueue(
+        home, identifier, parent, dict(ref, pages=pages), retry_failed=retry
+    )
 
 
 def attachment_ref(home, identifier, parent=None):

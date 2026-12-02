@@ -8,7 +8,7 @@ import time
 import pytest
 
 from qmd2 import attachments
-from qmd2.doc import render
+from qmd2.doc import render, version
 
 IMAGE = b'\x89PNG\r\n\x1a\n' + b'synthetic pixels' * 64
 PDF = b'%PDF-1.4\nsynthetic scan\n'
@@ -303,3 +303,95 @@ def test_an_empty_vision_read_with_prior_text_is_read_by_azure(vision, tmp_path,
         attachments.extract(row, image(tmp_path))
     assert row['azure_pages'] == 0
     assert azure_calls == []
+
+
+def whatsapp_image(home):
+    """A store holding one WhatsApp message with an archived image, its extraction queued."""
+    import hashlib
+
+    from qmd2.doc import dumps
+    from qmd2.ingestd import Ingestd
+
+    home.mkdir()
+    parent = 'wa:synthetic:9@g.us:message'
+    decoded = {
+        'id': 'message',
+        'chat': '9@g.us',
+        'sender': '8@s.whatsapp.net',
+        'timestamp': '2026-10-20T00:00:00Z',
+        'kind': 'message',
+        'text': 'Synthetic harbor',
+        'media': [
+            dict(type='image', mimetype='image/png', fileName='p.png', fileLength=str(len(IMAGE)))
+        ],
+    }
+    message = dumps({'raw': {'journal': 'synthetic'}, 'decoded': decoded}).encode()
+    for lane, key, body, labels in (
+        ('whatsapp', '9@g.us:message', message, {}),
+        ('attachment', parent + '/att/0', IMAGE, {'archive_only': 'true'}),
+    ):
+        root = home / 'spool' / lane
+        root.mkdir(parents=True)
+        (root / 'payload').write_bytes(body)
+        entry = dict(
+            schema='qmd.spool-entry.v1',
+            source=lane,
+            account='synthetic',
+            key=key,
+            sha256=hashlib.sha256(body).hexdigest(),
+            bytes=len(body),
+            path='payload',
+            captured_at='2026-10-20T00:00:00Z',
+            state={'labels': labels},
+        )
+        (root / 'index.jsonl').write_text(json.dumps(entry) + '\n')
+    daemon = Ingestd(home, remote=False)
+    daemon.spool()
+    daemon.commit()
+    return daemon, parent + '/att/0'
+
+
+def test_materialise_retries_a_vision_empty_read_with_prior_text(vision, tmp_path, monkeypatch):
+    monkeypatch.setattr(
+        Ocr, 'answer', dict(engine='apple-vision@27.2/rev3', secs=0.2, pages=pages(text=''))
+    )
+    azure_calls = []
+    azure(azure_calls, monkeypatch)
+    home = tmp_path / 'qmd'
+    daemon, identifier = whatsapp_image(home)
+    try:
+        assert attachments.process(home, {'id': identifier})['state'] == 'unavailable'
+        daemon.spool()
+        daemon.attachment_outcomes()
+        daemon.commit()
+        stored = attachments.stored_outcome(home, identifier)
+        assert (stored['state'], stored['reason']) == ('unavailable', 'no_text')
+        assert stored['azure_pages'] == 0
+
+        # The image never had text: Vision's empty read is its answer, and Azure stays unasked.
+        assert attachments.materialise(home, identifier) == (identifier, 'unavailable')
+        assert attachments.demand(home, identifier, lambda message: None) == stored
+        assert not attachments.queue_path(home, identifier).exists()
+        assert azure_calls == []
+
+        # The text it had before: an exclusion's tombstone for its OCR output.
+        tombstone = dict(id=identifier + '/ocr', kind='tombstone', time='2026-10-20T00:00:00Z')
+        daemon.state.set('deleted:' + identifier + '/ocr', version(dict(tombstone, parts=[]), 1, 0))
+        daemon.commit()
+        assert attachments.materialise(home, identifier) == (identifier, 'queued')
+        row = json.loads(attachments.queue_path(home, identifier).read_text())
+        assert row['retry_of'] == stored['outcome_hash'] and row['ref']['prior_text'] is True
+        row = attachments.demand(home, identifier, lambda message: None)
+        assert row['state'] == 'done' and row['vision'] == 'empty' and row['azure_pages'] == 1
+        assert azure_calls == [('prebuilt-read', None)]
+        daemon.spool()
+        daemon.commit()
+        assert daemon.index.lookup(identifier) is None
+        done = attachments.stored_outcome(home, identifier)
+        assert done['state'] == 'done' and done['output_id'] == identifier + '/ocr'
+        assert TEXT in render(done['output'])
+    finally:
+        daemon.upload_pool.shutdown()
+        daemon.index.writer.wait_merging_threads()
+        daemon.state.db.close()
+        daemon.lock.close()

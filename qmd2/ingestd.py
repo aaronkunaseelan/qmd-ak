@@ -5,7 +5,9 @@ import concurrent.futures
 import contextlib
 import fcntl
 import hashlib
+import heapq
 import io
+import itertools
 import json
 import os
 import re
@@ -1520,14 +1522,50 @@ class Ingestd:
     def read_reindex_packs(self, job, rows, deadline, worked):
         source = job['source']
         sealed_done = set(job['sealed_done'])
-        for row in rows:
-            key = str(row['seq']) if source else row['source'] + ':' + str(row['seq'])
-            if source and (row['source'] != source or key not in job['bounds']):
+
+        def lane(rows):
+            for row in rows:
+                key = row['source'] + ':' + str(row['seq'])
+                start = job['cursor'].get(key, 0)
+                if key in sealed_done or (not row['sealed'] and start >= row['size']):
+                    continue
+                for pointer, head, body in self.packs.iter_pack(row, start):
+                    yield key, pointer, head, body
+                # Resumed only after the consumer applied this pack's last record.
+                if row['sealed']:
+                    job['sealed_done'].append(key)
+
+        # A full rebuild replays all lanes in one arrival order, the order live ingestion gave the
+        # comparator; records from before the arrival stamp come first, lane by lane. The merge
+        # depends only on each lane's next record, so a slice resumes from the per-pack cursors.
+        lanes = [
+            lane(list(group))
+            for _, group in itertools.groupby([] if source else rows, lambda row: row['source'])
+        ]
+        for key, pointer, _, body in heapq.merge(*lanes, key=lambda r: r[2].get('arrived') or 0):
+            self.reindex_doc_id = None
+            doc = json.loads(body)
+            self.reindex_doc_id = doc['id']
+            self.index.upsert(doc, pointer)
+            key_epoch = 'epoch:' + doc['source']
+            self.queue_checkpoint(
+                key_epoch,
+                max(self.checkpoint(key_epoch, 0), doc['version'].get('epoch', 0)),
+            )
+            job['cursor'][key] = pointer['rec_off'] + pointer['rec_len']
+            if time.monotonic() >= deadline:
+                for one in lanes:
+                    one.close()
+                self.commit()
+                return False
+            if time.monotonic() - self.last_commit >= 10:
+                self.commit()
+        for row in rows if source else []:
+            key = str(row['seq'])
+            if row['source'] != source or key not in job['bounds']:
                 continue
             start = job['cursor'].get(key, 0)
-            if key in sealed_done or (source and start >= job['bounds'][key]):
-                continue
-            if not source and not row['sealed'] and start >= row['size']:
+            if key in sealed_done or start >= job['bounds'][key]:
                 continue
             if time.monotonic() >= deadline and worked:
                 self.commit()
@@ -1536,21 +1574,11 @@ class Ingestd:
             self.reindex_doc_id = None
             for pointer, head, body in self.packs.iter_pack(row, start):
                 self.reindex_doc_id = None
-                if source:
-                    if pointer['rec_off'] >= job['bounds'][key]:
-                        break
-                    if not self.reparse_raw(pointer, head, body, deadline):
-                        self.commit()
-                        return False
-                else:
-                    doc = json.loads(body)
-                    self.reindex_doc_id = doc['id']
-                    self.index.upsert(doc, pointer)
-                    key_epoch = 'epoch:' + doc['source']
-                    self.queue_checkpoint(
-                        key_epoch,
-                        max(self.checkpoint(key_epoch, 0), doc['version'].get('epoch', 0)),
-                    )
+                if pointer['rec_off'] >= job['bounds'][key]:
+                    break
+                if not self.reparse_raw(pointer, head, body, deadline):
+                    self.commit()
+                    return False
                 job['cursor'][key] = pointer['rec_off'] + pointer['rec_len']
                 if time.monotonic() >= deadline:
                     self.commit()
