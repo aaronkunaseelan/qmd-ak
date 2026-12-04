@@ -1512,6 +1512,11 @@ def azure_di(path, model, pages=None):
         raise
 
 
+def too_thin(text):
+    """Whether a read holds fewer than three words: letters, three or more, in any script."""
+    return len(re.findall(r'[^\W\d_]{3,}', text)) < 3
+
+
 def extract(row, path, step=lambda message: None):
     with path.open('rb') as source:
         kind = route(extraction_type(detect(source.read(4096))))
@@ -1548,7 +1553,9 @@ def extract(row, path, step=lambda message: None):
                 read = (None, 'pages_selected', None)
                 if kind == 'image' or not pages:
                     read = vision_ocr(path)
-            if read[0] is not None and not (read[0] == '' and row['ref'].get('prior_text')):
+            # Too thin to count on an attachment that had text before: a loss, not an answer.
+            lost = read[0] is not None and too_thin(read[0]) and row['ref'].get('prior_text')
+            if read[0] is not None and not lost:
                 text, model, row['pages_read'] = read
                 row['azure_pages'] = 0
                 # m3 reads the whole document (an image is one page) and answers how many it read.
@@ -1556,8 +1563,7 @@ def extract(row, path, step=lambda message: None):
             else:
                 if read[1] is not None and read[0] is None:
                     row['vision'] = read[1]
-                if read[0] == '':
-                    # This attachment had text before: an empty read is a loss, not its answer.
+                if lost:
                     row['vision'] = 'empty'
                 text, model, row['azure_pages'] = azure_di(
                     path, 'prebuilt-layout' if kind in ('pdf', 'docx') else 'prebuilt-read', pages
@@ -1567,7 +1573,7 @@ def extract(row, path, step=lambda message: None):
                 row['pages_read'] = row['azure_pages']
         row['pages_requested'] = selected_pages(pages) if pages else None
         row['model'] = model
-        if len(re.findall(r'[^\W\d_]{3,}', text)) < 3:
+        if too_thin(text):
             raise Unavailable('no_text')
         return text, model, 'ocr' if kind == 'image' else 'text'
     text = path.read_bytes().decode('utf-8-sig', errors='replace')

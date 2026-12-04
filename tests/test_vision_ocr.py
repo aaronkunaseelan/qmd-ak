@@ -305,6 +305,34 @@ def test_an_empty_vision_read_with_prior_text_is_read_by_azure(vision, tmp_path,
     assert azure_calls == []
 
 
+def test_a_thin_vision_read_with_prior_text_is_read_by_azure(vision, tmp_path, monkeypatch):
+    monkeypatch.setattr(
+        Ocr, 'answer', dict(engine='apple-vision@27.2/rev3', secs=0.2, pages=pages(text='| 1'))
+    )
+    azure_calls = []
+    azure(azure_calls, monkeypatch)
+    row = dict(ref={'prior_text': True})
+    text, model, tag = attachments.extract(row, image(tmp_path))
+    assert (text, model, tag) == (
+        TEXT,
+        'azure-document-intelligence:prebuilt-read@2024-11-30',
+        'ocr',
+    )
+    assert row['vision'] == 'empty'
+    assert row['azure_pages'] == 1
+    assert azure_calls == [('prebuilt-read', None)]
+
+    # Without prior_text the same thin read is Vision's answer, and Azure stays unasked.
+    azure_calls.clear()
+    row = dict(ref={})
+    with pytest.raises(attachments.Unavailable, match='no_text'):
+        attachments.extract(row, image(tmp_path))
+    assert row['model'] == 'apple-vision@27.2/rev3'
+    assert row['azure_pages'] == 0
+    assert 'vision' not in row
+    assert azure_calls == []
+
+
 def whatsapp_image(home):
     """A store holding one WhatsApp message with an archived image, its extraction queued."""
     import hashlib
@@ -387,6 +415,48 @@ def test_materialise_retries_a_vision_empty_read_with_prior_text(vision, tmp_pat
         daemon.spool()
         daemon.commit()
         assert daemon.index.lookup(identifier) is None
+        done = attachments.stored_outcome(home, identifier)
+        assert done['state'] == 'done' and done['output_id'] == identifier + '/ocr'
+        assert TEXT in render(done['output'])
+    finally:
+        daemon.upload_pool.shutdown()
+        daemon.index.writer.wait_merging_threads()
+        daemon.state.db.close()
+        daemon.lock.close()
+
+
+def test_materialise_retries_a_thin_vision_read_with_prior_text(vision, tmp_path, monkeypatch):
+    monkeypatch.setattr(
+        Ocr, 'answer', dict(engine='apple-vision@27.2/rev3', secs=0.2, pages=pages(text='| 1'))
+    )
+    azure_calls = []
+    azure(azure_calls, monkeypatch)
+    home = tmp_path / 'qmd'
+    daemon, identifier = whatsapp_image(home)
+    try:
+        assert attachments.process(home, {'id': identifier})['state'] == 'unavailable'
+        daemon.spool()
+        daemon.attachment_outcomes()
+        daemon.commit()
+        stored = attachments.stored_outcome(home, identifier)
+        assert (stored['state'], stored['reason'], stored['azure_pages']) == (
+            'unavailable',
+            'no_text',
+            0,
+        )
+
+        # The text it had before: an exclusion's tombstone for its OCR output.
+        tombstone = dict(id=identifier + '/ocr', kind='tombstone', time='2026-10-20T00:00:00Z')
+        daemon.state.set('deleted:' + identifier + '/ocr', version(dict(tombstone, parts=[]), 1, 0))
+        daemon.commit()
+        assert attachments.materialise(home, identifier) == (identifier, 'queued')
+        row = json.loads(attachments.queue_path(home, identifier).read_text())
+        assert row['retry_of'] == stored['outcome_hash'] and row['ref']['prior_text'] is True
+        row = attachments.demand(home, identifier, lambda message: None)
+        assert row['state'] == 'done' and row['vision'] == 'empty' and row['azure_pages'] == 1
+        assert azure_calls == [('prebuilt-read', None)]
+        daemon.spool()
+        daemon.commit()
         done = attachments.stored_outcome(home, identifier)
         assert done['state'] == 'done' and done['output_id'] == identifier + '/ocr'
         assert TEXT in render(done['output'])
