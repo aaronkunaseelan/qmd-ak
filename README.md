@@ -11,6 +11,7 @@ qmd is a personal archive and retrieval CLI for people and agents working across
 - Enumerate newly arrived document versions with a resumable feed, including late-published items whose own timestamps are old.
 - Keep raw and parsed versions in Backblaze B2 packs, with local document caching and a rebuildable Tantivy search store.
 - Extract text from a file, stdin or URL without adding it to the archive. Explicit `add` and materialisation use the archival path instead.
+- Check whether files are already archived as they are now, read-only, before deleting them: `qmd custody PATH...`.
 - Inspect named red/green verification checks and their reasons. Missing timestamps and unreadable status are failures, not empty success.
 
 ```sh

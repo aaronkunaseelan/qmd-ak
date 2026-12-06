@@ -187,7 +187,7 @@ if phase=='start':
  (home/'reindex.request').write_text(json.dumps({'id':'sliced','source':'whatsapp'}))
  d.request(seconds=.000001)
  assert (home/'reindex.request').exists()
- d.last_status=0;d.publish_status()
+ d.last_status=float('-inf');d.publish_status()
  status=json.loads((home/'status.json').read_text())['maintenance']
  assert status['source']=='whatsapp' and status['stage'] in ('prepare','read','tombstones')
  assert status['started_at'] <= status['last_slice_at']
@@ -220,7 +220,7 @@ else:
   d.request(seconds=.000001)
   if not (home/'reindex.request').exists():break
  assert json.loads((home/'reindex.result').read_text())=={'id':'sliced','ok':True}
- d.last_status=0;d.publish_status()
+ d.last_status=float('-inf');d.publish_status()
  assert json.loads((home/'status.json').read_text())['maintenance'] is None
  assert not d.index.lookup('wa:synthetic:7@lid:one')
  assert not d.index.lookup('wa:synthetic:7@lid:two')
@@ -263,7 +263,7 @@ if phase=='start':
  write('gmail','one');write('whatsapp','two');d.commit()
  assert not d.reindex(seconds=.000001)
  assert d.visible_index.writer is None
- d.last_status=0;d.publish_status()
+ d.last_status=float('-inf');d.publish_status()
  status=__import__('json').loads((home/'status.json').read_text())['maintenance']
  assert status['source'] is None and status['stage']=='read'
  assert status['started_at'] <= status['last_slice_at']
@@ -280,7 +280,7 @@ else:
  assert d.index.lookup('gmail:appended')
  assert d.index.lookup('file:synthetic:earlier')
  assert d.state.get('maintenance') is None
- d.last_status=0;d.publish_status()
+ d.last_status=float('-inf');d.publish_status()
  assert __import__('json').loads((home/'status.json').read_text())['maintenance'] is None
 '''
     store = tmp_path / 'store'

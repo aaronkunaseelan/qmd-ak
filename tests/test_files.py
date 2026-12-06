@@ -202,6 +202,55 @@ def test_walk_skips_git_internals(tmp_path, monkeypatch):
     assert daemon.index.lookup('file:synthetic:repo/.git/synthetic-object') is None
 
 
+def test_walk_prunes_nested_checkout(tmp_path, monkeypatch):
+    """A checkout below a root's top level is reconstructable, so the walk prunes it."""
+    from qmd2.ingestd import Ingestd
+
+    monkeypatch.setenv('HOME', str(tmp_path))
+    root = tmp_path / 'workbench' / 'synthetic'
+    proj = root / 'proj'
+    clone = proj / 'sources' / 'clone'
+    checkout = proj / 'checkout'
+    clone.mkdir(parents=True)
+    checkout.mkdir()
+    (proj / '.git').mkdir()
+    (proj / 'a.md').write_text('synthetic lighthouse project')
+    (clone / 'x.md').write_text('synthetic clone bytes')
+    (clone / 'second.md').write_text('synthetic clone second')
+    (checkout / 'z.md').write_text('synthetic checkout bytes')
+    daemon = Ingestd(tmp_path / 'store', remote=False)
+    _walk_files(daemon, root)
+    assert set(daemon.checkpoint('files:synthetic')) == {
+        'proj/a.md',
+        'proj/sources/clone/x.md',
+        'proj/sources/clone/second.md',
+        'proj/checkout/z.md',
+    }
+    assert daemon.checkpoint('receipt:files')['excluded'] == 0
+    (clone / '.git').mkdir()
+    (checkout / '.git').mkdir()
+    _walk_files(daemon, root)
+    assert set(daemon.checkpoint('files:synthetic')) == {'proj/a.md'}
+    assert daemon.checkpoint('receipt:files')['excluded'] == 2
+    assert daemon.index.lookup('file:synthetic:proj/sources/clone/x.md') is not None
+
+
+def test_walk_keeps_git_file_worktree(tmp_path, monkeypatch):
+    """A `.git` file points at a worktree's gitdir; the directory is not a checkout."""
+    from qmd2.ingestd import Ingestd
+
+    monkeypatch.setenv('HOME', str(tmp_path))
+    root = tmp_path / 'workbench' / 'synthetic'
+    worktree = root / 'proj' / 'wt'
+    worktree.mkdir(parents=True)
+    (worktree / '.git').write_text('gitdir: /synthetic/elsewhere\n')
+    (worktree / 'y.md').write_text('synthetic worktree beacon')
+    daemon = Ingestd(tmp_path / 'store', remote=False)
+    _walk_files(daemon, root)
+    assert set(daemon.checkpoint('files:synthetic')) == {'proj/wt/y.md'}
+    assert daemon.index.search('beacon')
+
+
 def test_files_chain_and_failed_root(tmp_path, monkeypatch):
     monkeypatch.setenv('HOME', str(tmp_path))
     root = tmp_path / 'workbench' / 'synthetic'

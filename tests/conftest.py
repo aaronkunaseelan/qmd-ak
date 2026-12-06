@@ -13,7 +13,7 @@ import pytest
 
 os.environ['QMD2_ACCOUNTS'] = str(Path(__file__).with_name('accounts.json'))
 
-from qmd2 import attachments, mullvad
+from qmd2 import attachments, ingestd, mullvad
 
 OPEN_GUARD = (
     'import sys, qmd2.attachments as attachments; '
@@ -97,5 +97,22 @@ def exits(tmp_path, monkeypatch, loopback_allowed):
         thread.join()
         log = tmp_path / 'tunnels.jsonl'
         for started in map(json.loads, log.read_text().splitlines() if log.exists() else []):
-            with pytest.raises(ProcessLookupError):
-                os.kill(started['pid'], 0)
+            try:
+                stat = Path(f'/proc/{started["pid"]}/stat').read_text()
+            except FileNotFoundError:
+                continue
+            assert stat.rsplit(')', 1)[1].split()[0] == 'Z', started
+
+
+@pytest.fixture(autouse=True)
+def private_state(tmp_path, monkeypatch):
+    """No test appends to the live read log (or any other $XDG_STATE_HOME file)."""
+    monkeypatch.setenv('XDG_STATE_HOME', str(tmp_path / 'xdg-state'))
+
+
+@pytest.fixture(autouse=True)
+def private_lease(tmp_path, monkeypatch):
+    """No test takes the production heavy lease: ingestd reads its path at import, so patch that too."""
+    lease = tmp_path / 'heavy.lock'
+    monkeypatch.setenv('QMD2_HEAVY_LEASE', str(lease))
+    monkeypatch.setattr(ingestd, 'LEASE', lease)

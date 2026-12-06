@@ -2,6 +2,7 @@
 
 import argparse
 from contextlib import nullcontext
+from datetime import datetime, timezone
 import json
 import os
 import re
@@ -38,7 +39,7 @@ def read_command(home, args):
         if args.command == 'grep':
             return grep_command(reader, args)
         identifiers = args.ids if args.command == 'get' else [args.id]
-        results, missing, failed = [], False, False
+        results, printed, missing, failed = [], [], False, False
         for identifier in identifiers:
             try:
                 if (
@@ -72,6 +73,7 @@ def read_command(home, args):
                         else reader.get(identifier)
                     )
                 results.append(read_result(reader, args, identifier, docs))
+                printed.extend(docs)
             except LookupError:
                 from .reads import read_identifier
 
@@ -88,6 +90,7 @@ def read_command(home, args):
                 if len(identifiers) > 1:
                     print(f"=== {result['id']} ===")
                 print(result.get('text', dumps(result)))
+        PRINTED.extend((doc['id'], doc.get('time')) for doc in printed)
         return EXIT_CODES['missing' if missing else 'failed' if failed else 'ok'][0]
     finally:
         reader.close()
@@ -114,6 +117,7 @@ def grep_command(reader, args):
             f"{r['id']}  {r['time']}  {r['sender']}/{r['chat']}  {r['line']}" for r in rows
         )
     )
+    PRINTED.extend((row['id'], row['time']) for row in rows)
     return EXIT_CODES['ok'][0]
 
 
@@ -371,6 +375,18 @@ def build_parser():
         description='fresh_through: every item published before this time is captured or explicitly excluded; null means unknown. Not an item-time enumeration boundary; use feed for late arrivals.',
     )
     stat.add_argument('--json', action='store_true')
+    custody = commands.add_parser(
+        'custody',
+        description=(
+            'Read-only: is each named file archived as it is now? A directory is walked,\n'
+            'links not followed, and each regular file inside is judged on its own.\n'
+            'States: held (its current bytes are archived), behind (archived but not\n'
+            'current), excluded (the files source skips it on purpose), unknown (under no\n'
+            'root, or never seen). Exit 0 when every file is held, 3 when any is not.'
+        ),
+    )
+    custody.add_argument('paths', nargs='+', metavar='PATH')
+    custody.add_argument('--json', action='store_true')
     reindex = commands.add_parser(
         'reindex',
         description='Operator verb: request an ingestd rebuild/reparse; --reset-source re-captures a source without touching its docs; --revive-reset rewrites the docs a reset tombstoned. Requires coordinated maintenance.',
@@ -473,6 +489,7 @@ def search_command(home, args):
             print(
                 f"{row['id']}  {row['title']}{' [gone]' if row.get('gone') else ''}\n{row['snippet']}\n"
             )
+    PRINTED.extend((row['id'], row.get('time')) for row in rows)
 
 
 def add_command(home, args, parser):
@@ -553,7 +570,7 @@ def extract_command(args):
 def raw_command(home, args, parser):
     from .attachments import attachment_identifier, media_source, temporary_refusal
 
-    loc = None
+    loc, item_time = None, None
     if attachment_identifier(args.id):
         # An attachment id answers with its original bytes; an output id keeps its document.
         try:
@@ -582,6 +599,7 @@ def raw_command(home, args, parser):
         if len(docs) != 1:
             parser.error('--raw requires one document id')
         doc = docs[0]
+        item_time = doc.get('time')
         if not args.out and (
             doc.get('credential')
             or (
@@ -624,6 +642,7 @@ def raw_command(home, args, parser):
     finally:
         if isinstance(loc, Path):
             loc.unlink(missing_ok=True)
+    PRINTED.append((args.id, item_time))
     return EXIT_CODES['ok'][0]
 
 
@@ -663,6 +682,7 @@ def browse_command(home, args):
         )
     else:
         print('\n'.join(f"{r['id']}  {r['title']}" for r in rows))
+    PRINTED.extend((row['id'], row.get('time')) for row in rows)
 
 
 def status_command(home, args):
@@ -676,6 +696,23 @@ def status_command(home, args):
         if args.json
         else '\n'.join(f"{s}: lag {r['lag_s']} s" for s, r in result['sources'].items())
     )
+
+
+def custody_command(home, args, parser):
+    from .custody import run
+
+    try:
+        rows = run(home, args.paths)
+    except ValueError as error:
+        parser.error(str(error))
+    held = sum(row['state'] == 'held' for row in rows)
+    if args.json:
+        print(dumps(dict(files=rows, held=held, not_held=len(rows) - held)))
+    else:
+        for row in rows:
+            print(f"{row['state']}  {row['path']}")
+        print(f'held {held}, not held {len(rows) - held}')
+    return EXIT_CODES['ok' if rows and held == len(rows) else 'missing'][0]
 
 
 def reindex_command(home, args, parser):
@@ -730,9 +767,64 @@ def feed_items(items, origins, not_origins, hosts=None, not_hosts=None):
     ]
 
 
+READ_VERBS = ('search', 'get', 'thread', 'grep', 'browse', 'feed')
+READ_LOG_BYTES = 20 * 1024**2
+PRINTED = []  # the ids and item times a read printed, in output order
+
+
+def read_time(value):
+    """An item time as the log records it: the row's own ISO text, or epoch seconds as ISO."""
+    if isinstance(value, (int, float)):
+        return datetime.fromtimestamp(value, timezone.utc).isoformat()
+    return value or None
+
+
+def read_caller():
+    """QMD_CALLER, else the parent process's name, else unknown."""
+    if os.environ.get('QMD_CALLER'):
+        return os.environ['QMD_CALLER']
+    try:
+        return Path(f'/proc/{os.getppid()}/comm').read_text().strip() or 'unknown'
+    except OSError:
+        return 'unknown'
+
+
+def read_via():
+    """`ssh <client address>` for SSH_CONNECTION (the Mac shim), else local."""
+    fields = os.environ.get('SSH_CONNECTION', '').split()
+    return f'ssh {fields[0]}' if fields else 'local'
+
+
+def read_log(verb):
+    """Append one line per successful read: its keys, times, count and caller, never query text.
+
+    The file rotates to reads.jsonl.1 past 20 MiB; a failed write changes no output or exit code.
+    """
+    try:
+        state = Path(os.environ.get('XDG_STATE_HOME', Path.home() / '.local/state'))
+        path = state / 'qmd2' / 'reads.jsonl'
+        path.parent.mkdir(parents=True, exist_ok=True)
+        if path.exists() and path.stat().st_size > READ_LOG_BYTES:
+            os.replace(path, Path(str(path) + '.1'))
+        record = dict(
+            at=datetime.now(timezone.utc).isoformat(),
+            verb=verb,
+            caller=read_caller(),
+            via=read_via(),
+            keys=[key for key, _ in PRINTED[:50]],
+            times=[read_time(moment) for _, moment in PRINTED[:50]],
+            n=len(PRINTED),
+        )
+        with path.open('a') as out:
+            out.write(json.dumps(record, ensure_ascii=False) + '\n')
+    except OSError:
+        pass
+
+
 def main():
     parser = build_parser()
     args = parse_args(parser)
+    PRINTED.clear()
     try:
         home = args.home
         if args.command == 'contract':
@@ -761,12 +853,13 @@ def main():
             return add_command(home, args, parser)
         if args.command == 'extract':
             return extract_command(args)
+        code = EXIT_CODES['ok'][0]
         if args.command == 'search':
             search_command(home, args)
         elif args.command in ('thread', 'grep') or (args.command == 'get' and not args.raw):
-            return read_command(home, args)
+            code = read_command(home, args)
         elif args.command == 'get':
-            return raw_command(home, args, parser)
+            code = raw_command(home, args, parser)
         elif args.command == 'browse':
             browse_command(home, args)
         elif args.command == 'feed':
@@ -775,10 +868,12 @@ def main():
             feed = Feed(home, args.source)
             try:
                 result = feed.read(args.after, args.since_arrival, args.limit)
+                items = result['items']
                 if args.origin or args.not_origin or args.host or args.not_host:
-                    result['items'] = feed_items(
-                        result['items'], args.origin, args.not_origin, args.host, args.not_host
+                    items = result['items'] = feed_items(
+                        items, args.origin, args.not_origin, args.host, args.not_host
                     )
+                PRINTED.extend((entry['id'], entry['time']) for entry in items)
                 print(dumps(result))
             except ValueError as exc:
                 parser.error(str(exc))
@@ -786,9 +881,13 @@ def main():
                 feed.close()
         elif args.command == 'status':
             status_command(home, args)
+        elif args.command == 'custody':
+            return custody_command(home, args, parser)
         elif args.command == 'reindex':
             reindex_command(home, args, parser)
-        return EXIT_CODES['ok'][0]
+        if code == EXIT_CODES['ok'][0] and args.command in READ_VERBS:
+            read_log(args.command)
+        return code
     except LookupError:
         print('qmd2: not found', file=sys.stderr)
         return EXIT_CODES['missing'][0]

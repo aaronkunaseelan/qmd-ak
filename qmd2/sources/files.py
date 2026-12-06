@@ -95,6 +95,11 @@ def excluded_path(path):
     return None
 
 
+def nested_checkout(path):
+    """A directory deeper than a root's top level that holds its own `.git` directory."""
+    return (Path(path) / '.git').is_dir()
+
+
 def publication(path, size, head):
     if reason := excluded_path(path):
         return reason
@@ -329,24 +334,36 @@ class Walker:
     def walk_root(self, daemon, root_name, root, lanes, archive_due, started, totals):
         key = 'files:' + root_name
         old = dict(daemon.checkpoint(key, {}) or {})
-        errors = []
+        errors, pruned = [], []
         try:
             if not root.is_dir():
                 raise OSError()
             for directory, dirs, names in os.walk(
                 root, onerror=lambda e: errors.append(type(e).__name__), followlinks=False
             ):
-                dirs[:] = [
-                    d
-                    for d in dirs
-                    if not excluded_path(str(Path(directory).relative_to(root) / d / '_'))
-                    and not (Path(directory) / d).is_symlink()
-                ]
+                keep = []
+                for name in dirs:
+                    relative = Path(directory).relative_to(root) / name
+                    path = Path(directory) / name
+                    if excluded_path(str(relative / '_')) or path.is_symlink():
+                        continue
+                    if len(relative.parts) > 1 and nested_checkout(path):
+                        pruned.append(relative.as_posix())
+                        continue
+                    keep.append(name)
+                dirs[:] = keep
                 for name in names:
                     path = Path(directory) / name
                     yield from self.walk_file(
                         daemon, root_name, root, path, old, lanes, archive_due, started, totals
                     )
+            if pruned:
+                lanes['files']['excluded'] += len(pruned)
+                stale = [k for k in old if any(k.startswith(p + '/') for p in pruned)]
+                for relative in stale:
+                    del old[relative]
+                if stale:
+                    daemon.queue_checkpoint(key, old)
             if not errors:
                 daemon.queue_checkpoint('files-complete:' + root_name, time.time())
         except OSError:

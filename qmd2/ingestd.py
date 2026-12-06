@@ -205,8 +205,8 @@ class Ingestd:
         self.last_status = float('-inf')
         self.published_newest = {}
         self.publish_on_commit = True
-        self.last_maintenance = 0
-        self.last_walk = 0
+        self.last_maintenance = float('-inf')
+        self.last_walk = float('-inf')
         self.files = []
         self.fetches = {}
         self.spool_errors = {}
@@ -1657,7 +1657,7 @@ class Ingestd:
                 )
                 if waiting != self.waiting_for_lease:
                     self.waiting_for_lease = waiting
-                    self.last_status = 0
+                    self.last_status = float('-inf')
                     self.publish_status()
                 return
             self.heavy_lock = lock

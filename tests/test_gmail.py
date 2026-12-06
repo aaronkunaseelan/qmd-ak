@@ -361,7 +361,7 @@ def test_gmail_spool_chain(tmp_path):
     daemon.record('attachment', json.dumps(attachment).encode(), {'key': attachment['id']})
     daemon.commit()
     assert daemon.index.lookup(attachment['id']) is None
-    daemon.last_status = 0
+    daemon.last_status = float('-inf')
     daemon.publish_status()
     import subprocess
     import sys

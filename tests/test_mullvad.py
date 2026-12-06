@@ -17,6 +17,15 @@ from qmd2 import attachments, mullvad
 from qmd2.attachments import Failed, Unavailable
 
 
+def alive(pid):
+    # A tunnel whose parent died is orphaned to init; an init that never reaps leaves it a zombie.
+    try:
+        stat = Path(f'/proc/{pid}/stat').read_text()
+    except FileNotFoundError:
+        return False
+    return stat.rsplit(')', 1)[1].split()[0] != 'Z'
+
+
 def test_relay_selection_http_and_config(tmp_path, monkeypatch):
     calls = []
     relays = [
@@ -124,9 +133,9 @@ with mullvad.tunnel(mullvad.select_relays()[0], mullvad.credentials()):
             process.kill()
             process.wait(timeout=5)
             deadline = time.monotonic() + 5
-            while Path(f'/proc/{tunnel_pid}').exists() and time.monotonic() < deadline:
+            while alive(tunnel_pid) and time.monotonic() < deadline:
                 time.sleep(0.05)
-            assert not Path(f'/proc/{tunnel_pid}').exists()
+            assert not alive(tunnel_pid)
         finally:
             if process.poll() is None:
                 process.kill()

@@ -1374,3 +1374,27 @@ def test_full_rebuild_merges_a_legacy_record_without_an_arrival(tmp_path, monkey
         assert 'Synthetic rewritten beacon text' in get_docs(daemon.home, attachment + '/ocr')[0]['parts'][0]['text']
     finally:
         close_rebuilt(daemon)
+
+
+def test_lease_wait_publishes_on_a_young_clock(tmp_path, monkeypatch):
+    # monotonic() has no meaningful zero: a fresh VM reads well under STATUS_INTERVAL, so a
+    # forced publish that means "now" must not be written as last_status = 0.
+    import fcntl
+
+    from qmd2 import ingestd
+    from qmd2.ingestd import Ingestd
+
+    lease = tmp_path / 'heavy.lock'
+    monkeypatch.setattr(ingestd, 'LEASE', lease)
+    monkeypatch.setattr(time, 'monotonic', lambda: 0.3)
+    holder = lease.open('a')
+    fcntl.flock(holder, fcntl.LOCK_EX)
+    (tmp_path / 'reindex.request').write_text(json.dumps(dict(id='synthetic', source='gmail')))
+    daemon = Ingestd(tmp_path, remote=False)
+    try:
+        daemon.request()
+        status = json.loads((tmp_path / 'status.json').read_text())
+        assert status['maintenance']['stage'] == 'waiting_for_lease'
+    finally:
+        holder.close()
+        close_daemon(daemon)

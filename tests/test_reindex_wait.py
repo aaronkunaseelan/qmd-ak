@@ -24,7 +24,7 @@ d.commit()
 if sys.argv[2] == 'request':
  d.request()
  d.request()
- d.last_status = 0
+ d.last_status = float('-inf')
  d.publish_status()
 '''
 
