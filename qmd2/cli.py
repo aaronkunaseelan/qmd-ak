@@ -160,6 +160,10 @@ def read_result(reader, args, identifier, docs):
 
 DATE_HELP = 'ISO date/time (UTC if no offset); invalid dates are errors.'
 
+# --source also takes one of these group labels (qmd2.index.Index.filters), which selects
+# several lanes at once; feed takes one lane only.
+GROUPS = ('mail', 'articles', 'sessions', 'meetings')
+
 
 def flag_date(value):
     try:
@@ -219,7 +223,7 @@ def host_flags(parser):
     )
 
 
-def add_read_parsers(commands):
+def add_read_parsers(commands, source_choices):
     get = commands.add_parser(
         'get',
         formatter_class=argparse.RawDescriptionHelpFormatter,
@@ -238,7 +242,12 @@ def add_read_parsers(commands):
     get.add_argument(
         '--max-chars', type=int, help='Cap rendered text, not raw bytes; JSON marks truncation.'
     )
-    get.add_argument('--json', action='store_true')
+    get.add_argument(
+        '--json',
+        action='store_true',
+        help='One {id, text, truncated, docs} object for one id, a list for several;'
+        ' a --materialise failure is {id, state, reason}.',
+    )
     get.add_argument(
         '--raw', action='store_true', help='Original bytes for one id; no rendered options.'
     )
@@ -260,22 +269,34 @@ def add_read_parsers(commands):
     thread.add_argument('id')
     thread.add_argument('--around', type=int, default=8)
     thread.add_argument('--no-quoted', action='store_true')
-    thread.add_argument('--json', action='store_true')
+    thread.add_argument(
+        '--json',
+        action='store_true',
+        help='One {id, text, truncated, docs} object; docs are the thread in order.',
+    )
     grep = commands.add_parser(
         'grep', description='Regex over complete doc parts in an inclusive item-time window.'
     )
     grep.add_argument('regex')
     grep.add_argument('--since', required=True, type=flag_date, help=DATE_HELP)
     grep.add_argument('--until', required=True, type=flag_date, help=DATE_HELP)
-    grep.add_argument('--source', action='append')
-    grep.add_argument('--limit', type=int, default=100)
-    grep.add_argument('--json', action='store_true')
+    grep.add_argument('--source', action='append', choices=source_choices)
+    grep.add_argument('--limit', type=int, default=100, help='default 100')
+    grep.add_argument(
+        '--json',
+        action='store_true',
+        help='A list of {id, time, sender, chat, line}, one row per matching line.',
+    )
     origin_flags(grep)
     host_flags(grep)
     get.add_argument('--cold', action='store_true', help=argparse.SUPPRESS)
 
 
 def build_parser():
+    from .sources import SOURCES
+
+    sources = [name for name, *_ in SOURCES]
+    source_choices = sources + list(GROUPS)
     parser = argparse.ArgumentParser(
         prog='qmd2',
         epilog=LEGEND,
@@ -291,14 +312,19 @@ def build_parser():
     )
     search.add_argument('query', nargs='?')
     search.add_argument('--lex', nargs='?', const=True)
-    search.add_argument('--source')
+    search.add_argument('--source', choices=source_choices)
     search.add_argument('--since', type=flag_date, help=DATE_HELP)
     search.add_argument('--until', type=flag_date, help=DATE_HELP)
-    search.add_argument('--limit', type=int, default=10)
-    search.add_argument('--json', action='store_true')
+    search.add_argument('--limit', type=int, default=10, help='at most 100 (default 10)')
+    search.add_argument(
+        '--json',
+        action='store_true',
+        help='A list of {id, source, title, time, snippet, score, ...}; files also carry'
+        ' gone and also_at.',
+    )
     origin_flags(search)
     host_flags(search)
-    add_read_parsers(commands)
+    add_read_parsers(commands, source_choices)
     attachments = commands.add_parser('attachments').add_subparsers(
         dest='attachment_command', required=True
     )
@@ -346,26 +372,34 @@ def build_parser():
         'browse',
         description='Current docs by item time, newest first; inclusive date filters. Use feed to enumerate arrivals, including late items.',
     )
-    browse.add_argument('--source')
+    browse.add_argument('--source', choices=source_choices)
     browse.add_argument('--since', type=flag_date, help=DATE_HELP)
     browse.add_argument('--until', type=flag_date, help=DATE_HELP)
-    browse.add_argument('--limit', type=int, default=10)
+    browse.add_argument('--limit', type=int, default=10, help='at most 100 (default 10)')
     browse.add_argument('--cursor', type=int, default=0)
-    browse.add_argument('--json', action='store_true')
+    browse.add_argument(
+        '--json',
+        action='store_true',
+        help='One {results: [{id, source, title, time, snippet, ...}], cursor} object;'
+        ' instapaper, x and calendar rows add where, bookmarked or end.',
+    )
     origin_flags(browse)
     host_flags(browse)
-    from .sources import SOURCES
-
     feed = commands.add_parser(
         'feed',
         description='Arrival order, not item time: includes late arrivals and stored versions. Response items carry changes; resume with next via --after, even when items is empty. QMD_UNTIL filters item time, not arrival.',
     )
-    feed.add_argument('--source', required=True, choices=[name for name, *_ in SOURCES])
+    feed.add_argument('--source', required=True, choices=sources)
     start = feed.add_mutually_exclusive_group(required=True)
     start.add_argument('--after', help='Opaque next token from the preceding response.')
     start.add_argument('--since-arrival', type=flag_date, help=DATE_HELP)
-    feed.add_argument('--limit', type=int, default=500)
-    feed.add_argument('--json', action='store_true', required=True)
+    feed.add_argument('--limit', type=int, default=500, help='default 500')
+    feed.add_argument(
+        '--json',
+        action='store_true',
+        required=True,
+        help='One qmd.feed.v1 object {schema, source, items, next, head, complete}.',
+    )
     origin_flags(feed)
     host_flags(feed)
     contract = commands.add_parser('contract')
